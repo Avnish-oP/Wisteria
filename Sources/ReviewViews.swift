@@ -66,6 +66,29 @@ extension Assistant {
                     }.glassCard()
                 }.buttonStyle(.plain)
             }
+            let occurrences = store.data.items.filter {
+                $0.occurrenceDay.map(snapshot.contains) ?? false
+            }.sorted { ($0.occurrenceDay ?? .distantPast) > ($1.occurrenceDay ?? .distantPast) }
+            if !occurrences.isEmpty {
+                DisclosureGroup("Recurring history") {
+                    ForEach(occurrences) { task in
+                        Button { edit(task) } label: {
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(task.title).fontWeight(.medium)
+                                    if let date = task.occurrenceDay {
+                                        Text(date.formatted(date: .abbreviated, time: .omitted))
+                                            .font(.caption).foregroundStyle(muted)
+                                    }
+                                }
+                                Spacer()
+                                Text(task.outcome?.rawValue ?? (task.completed == nil ? "Pending" : "Completed"))
+                                    .font(.caption.weight(.semibold)).foregroundStyle(ember)
+                            }.padding(.vertical, 5)
+                        }.buttonStyle(.plain)
+                    }
+                }.glassCard()
+            }
             let groups = Dictionary(grouping: snapshot.sessions, by: snapshot.group)
             if !groups.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
@@ -124,7 +147,7 @@ extension Assistant {
                 Text("Completed tasks").font(.headline)
                 if snapshot.finished.isEmpty { Text("No tasks finished in this period.").foregroundStyle(muted) }
                 ForEach(snapshot.finished) { item in
-                    Text(item.title).glassCard()
+                    row(item)
                 }
             case .carryover:
                 Text("Carryover").font(.headline)

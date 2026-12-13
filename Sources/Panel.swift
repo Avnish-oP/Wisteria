@@ -47,7 +47,7 @@ final class Desktop: NSObject, NSApplicationDelegate {
         panel.contentView = ClickThroughHostingView(rootView: Assistant(store: store, state: state,
                                                               close: close, reposition: position))
         routeObserver = state.$route.sink { [weak self] route in
-            if route == .task || route == .project || route == .reminderEditor || route == .learningEditor {
+            if route == .series || route == .task || route == .project || route == .reminderEditor || route == .learningEditor {
                 self?.panel.makeKey()
             }
         }
@@ -121,6 +121,13 @@ final class Desktop: NSObject, NSApplicationDelegate {
     }
 
     private func checkReminders() {
+        let today = Calendar.current.startOfDay(for: .now)
+        if store.data.series.contains(where: {
+            Calendar.current.startOfDay(for: $0.anchor) <= today &&
+                ($0.generatedThrough.map { Calendar.current.startOfDay(for: $0) < today } ?? true)
+        }) {
+            store.update { $0.reconcileSeries(at: .now) }
+        }
         store.refreshReminders()
         let due = Set(store.dueReminders)
         if banner.isVisible, bannerIDs.isDisjoint(with: due) { dismissBanner() }
@@ -176,7 +183,15 @@ final class Desktop: NSObject, NSApplicationDelegate {
     private func present() {
         state.visit = UUID()
         position()
+        let animate = !panel.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        panel.alphaValue = animate ? 0 : 1
         panel.orderFrontRegardless()
+        if animate {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                panel.animator().alphaValue = 1
+            }
+        }
         if ProcessInfo.processInfo.arguments.contains("--inspect-panel") { panel.makeKey() }
         logger.notice("Assistant is visible: \(self.panel.isVisible)")
     }

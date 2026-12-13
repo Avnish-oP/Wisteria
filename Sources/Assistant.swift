@@ -1,7 +1,7 @@
 import SwiftUI
 import ServiceManagement
 
-enum Route { case hidden, next, focus, library, inbox, task, project, settings, reminders, reminderEditor, learning, learningEditor, review }
+enum Route { case hidden, series, next, focus, library, inbox, task, project, settings, reminders, reminderEditor, learning, learningEditor, review }
 
 final class PanelState: ObservableObject {
     @Published var route: Route = .hidden
@@ -29,7 +29,13 @@ struct Assistant: View {
     @State var project = Project(name: "")
     @State var previous = Route.next
     @State var draft = ""
-    @State var suggestions: [String] = []
+    @State var suggestions: [StepDraft] = []
+    @State var chosenStep: UUID?
+    @State var manualSubtask = ""
+    @State var completionParent: UUID?
+    @State var seriesDraft = TaskSeries()
+    @State var pendingFocus: UUID?
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
     @State var selectedStepTask: UUID?
     @State var stepAttempt = UUID()
     @State var previousStepRequest: StepRequest?
@@ -62,7 +68,14 @@ struct Assistant: View {
     var fitting: [WorkItem] { ranked.filter { time == 0 || ($0.minutes.map { $0 <= time } ?? true) } }
     var stepParent: WorkItem? {
         if let id = selectedStepTask, let task = ranked.first(where: { $0.id == id }) { return task }
-        return fitting.isEmpty && time > 0 ? ranked.first : nil
+        guard time > 0 else { return nil }
+        if fitting.isEmpty { return ranked.first }
+        guard let urgent = ranked.first(where: {
+            $0.parent == nil && ($0.deadline ?? .distantFuture) <= .now.addingTimeInterval(86400)
+                && ($0.minutes ?? 0) > time
+        }), !fitting.contains(where: { store.data.descendants(of: urgent.id).contains($0.id) })
+        else { return nil }
+        return urgent
     }
     var stepMinutes: Int { time == 0 ? 15 : time }
     var request: StepRequest {
@@ -80,7 +93,9 @@ struct Assistant: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    completionActions
                     switch state.route {
+                    case .series: seriesEditor
                     case .next: next
                     case .focus: focus
                     case .library: library
@@ -97,12 +112,24 @@ struct Assistant: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.defaultScrollAnchor(.top)
+                .defaultScrollAnchor(.top, for: .sizeChanges)
             footer
         }
         .padding(18)
         .foregroundStyle(ivory)
-        .background { Glass(artwork: true) }
+        .background { Glass() }
         .preferredColorScheme(.dark)
+        .confirmationDialog("Switch focus?", isPresented: Binding(
+            get: { pendingFocus != nil }, set: { if !$0 { pendingFocus = nil } }
+        )) {
+            Button("Switch task") {
+                if let target = pendingFocus { beginFocus(target) }
+                pendingFocus = nil
+            }
+            Button("Keep focusing", role: .cancel) { pendingFocus = nil }
+        } message: {
+            Text("Wisteria will save your current session before starting the next one.")
+        }
         .task(id: request) {
             await loadSuggestion(request)
         }
@@ -187,11 +214,9 @@ struct Assistant: View {
             Text("Any").tag(0)
             ForEach([5, 10, 15, 30, 60], id: \.self) { Text("\($0)m").tag($0) }
         }.pickerStyle(.segmented).onChange(of: time) { _, _ in rotated = 0 }
-        if let parent = stepParent {
-            smallerStep(parent)
-        } else if let best = fitting.isEmpty ? nil : fitting[rotated % fitting.count] {
+        if let best = fitting.isEmpty ? nil : fitting[rotated % fitting.count] {
             VStack(alignment: .leading, spacing: 10) {
-                Text(category(best).uppercased())
+                Text(stepParent == nil ? category(best).uppercased() : "START A TASK THAT FITS")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .tracking(1.4).foregroundStyle(ember)
                 Text(best.title).font(.system(size: 26, weight: .semibold))
@@ -208,8 +233,10 @@ struct Assistant: View {
                 Button("Suggest smaller steps") { selectedStepTask = best.id }
                     .buttonStyle(.plain).font(.callout.weight(.semibold)).foregroundStyle(ember)
             }.glassCard()
-            ForEach(Array(fitting.filter { $0.id != best.id }.prefix(2))) { row($0, startable: true) }
-        } else {
+            if stepParent == nil {
+                ForEach(Array(fitting.filter { $0.id != best.id }.prefix(2))) { row($0, startable: true) }
+            }
+        } else if stepParent == nil {
             VStack(alignment: .leading, spacing: 10) {
                 Text(store.data.items.isEmpty ? "What’s one thing to do?" : "Nothing ready to start")
                     .font(.title3.weight(.semibold))
@@ -219,36 +246,52 @@ struct Assistant: View {
                 Button("Add a task") { edit(WorkItem(title: "")) }.buttonStyle(ActionStyle(primary: true))
             }.glassCard()
         }
+        if let parent = stepParent { smallerStep(parent) }
     }
 
     func smallerStep(_ parent: WorkItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("MAKE A SMALLER STEP").font(.system(size: 10, weight: .bold, design: .monospaced))
-                .tracking(1.2).foregroundStyle(ember)
+            Label("Work on a smaller step", systemImage: "sparkles")
+                .font(.caption.weight(.semibold)).foregroundStyle(ember)
             Text(parent.title).font(.title2.weight(.semibold))
-            Text("What can you finish in \(stepMinutes) minutes?").foregroundStyle(muted)
-            TextField("Write your first step", text: $draft)
-                .textFieldStyle(.roundedBorder).onSubmit { saveStep(parent) }
-            ForEach(suggestions, id: \.self) { suggestion in
-                Button {
-                    draft = suggestion
-                } label: {
-                    Label(suggestion, systemImage: suggestion == draft ? "checkmark.circle.fill" : "circle")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .multilineTextAlignment(.leading)
-                }.buttonStyle(ActionStyle())
-            }
             if let status { Text(status).font(.caption).foregroundStyle(muted) }
-            HStack {
-                if status != "Finding smaller steps…" {
-                    Button("Try AI again") { stepAttempt = UUID() }.buttonStyle(ActionStyle())
-                }
-                if selectedStepTask != nil {
-                    Button("Back to tasks") { selectedStepTask = nil }.buttonStyle(ActionStyle())
+            let selected = suggestions.filter { $0.selected && !clean($0.title).isEmpty }
+            let startID = selected.first(where: { $0.id == chosenStep })?.id ?? selected.first?.id
+            ForEach($suggestions) { $step in
+                HStack {
+                    Toggle(isOn: $step.selected) { Text("Keep " + step.title) }
+                        .labelsHidden().toggleStyle(.checkbox)
+                    TextField("Step title", text: $step.title).textFieldStyle(.roundedBorder)
+                    Stepper(value: $step.minutes, in: 1...180) {
+                        Text("\(step.minutes)m").monospacedDigit()
+                    }.fixedSize()
+                    Button { chosenStep = step.id } label: {
+                        Image(systemName: startID == step.id ? "play.circle.fill" : "play.circle")
+                    }.buttonStyle(.plain).foregroundStyle(ember)
+                        .disabled(!step.selected).accessibilityLabel("Start with " + step.title)
                 }
             }
-            Button("Start smaller step") { saveStep(parent) }
-                .buttonStyle(ActionStyle(primary: true)).disabled(clean(draft).isEmpty)
+            if !suggestions.isEmpty {
+                HStack {
+                    Button("Accept \(selected.count)") { saveSteps(parent) }
+                        .buttonStyle(ActionStyle()).disabled(selected.isEmpty)
+                    Button("Accept & start") { if let startID { saveSteps(parent, startID: startID) } }
+                        .buttonStyle(ActionStyle(primary: true)).disabled(startID == nil)
+                }
+            }
+            HStack {
+                TextField("Write your own step", text: $draft).textFieldStyle(.roundedBorder)
+                    .onSubmit { saveSteps(parent, manual: true) }
+                Button("Start step") { saveSteps(parent, manual: true) }
+                    .buttonStyle(ActionStyle()).disabled(clean(draft).isEmpty)
+            }
+            HStack {
+                Button("Try AI again") { stepAttempt = UUID() }.buttonStyle(ActionStyle())
+                    .disabled(status == "Finding smaller steps…")
+                if selectedStepTask != nil {
+                    Button("Close suggestions") { selectedStepTask = nil }.buttonStyle(ActionStyle())
+                }
+            }
         }.glassCard()
     }
 
@@ -265,22 +308,14 @@ struct Assistant: View {
         do {
             let result = try await requestSuggestions(.smallerSteps(title: title, minutes: minutes))
             guard !Task.isCancelled, request == query else { return }
-            suggestions = result
-            if draft.isEmpty { draft = result[0] }
+            suggestions = result.map { StepDraft(title: $0, minutes: minutes) }
+            chosenStep = suggestions.first?.id
             status = nil
         } catch {
             guard !Task.isCancelled, request == query else { return }
             status = (error as? SuggestionError)?.message ??
                 "Couldn’t reach OpenRouter. You can write your own step."
         }
-    }
-
-    func saveStep(_ parent: WorkItem) {
-        let title = clean(draft)
-        guard !title.isEmpty else { return }
-        let child = WorkItem(title: title, project: parent.project, parent: parent.id, minutes: stepMinutes,
-                             deadline: parent.deadline, objective: parent.objective)
-        if store.update({ $0.items.append(child); $0.start(child.id) }) { close() }
     }
 
     @ViewBuilder var focus: some View {
@@ -295,6 +330,9 @@ struct Assistant: View {
                     Text(clockLabel(running.elapsed(at: context.date)))
                         .font(.system(size: 56, weight: .light, design: .monospaced))
                     Text(target.title).font(.title3.weight(.semibold))
+                    if let parent = store.data.items.first(where: { $0.id == target.parent }) {
+                        Text(parent.title).font(.callout).foregroundStyle(muted)
+                    }
                     HStack {
                         Button(running.runningSince == nil ? "Resume" : "Pause") {
                             store.update {
@@ -305,7 +343,7 @@ struct Assistant: View {
                         Button("Switch task") { switching = true; state.route = .next }
                             .buttonStyle(ActionStyle())
                         Button("Finish task") {
-                            if store.update({ $0.complete(target.id) }) { state.route = .next }
+                            finish(target, fromFocus: true)
                         }.buttonStyle(ActionStyle(primary: true))
                     }
                 }.glassCard()
@@ -317,7 +355,18 @@ struct Assistant: View {
     }
 
     func start(_ id: UUID) {
-        if store.update({ $0.start(id) }) { close() }
+        if let active = store.data.focus, active.item != id, !switching { pendingFocus = id }
+        else { beginFocus(id) }
+    }
+
+    func beginFocus(_ id: UUID) {
+        guard store.update({ $0.start(id) }), store.data.focus?.item == id else { return }
+        showFocus()
+    }
+
+    func showFocus() {
+        switching = false
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { state.route = .focus }
     }
 
     func category(_ work: WorkItem) -> String {
@@ -328,7 +377,8 @@ struct Assistant: View {
     }
 
     func detail(_ work: WorkItem) -> String {
-        [work.deadline.map { "Due " + $0.formatted(.dateTime.month(.abbreviated).day()) },
+        let parent = store.data.items.first(where: { $0.id == work.parent })
+        return [parent?.title, work.deadline.map { "Due " + $0.formatted(.dateTime.month(.abbreviated).day()) },
          work.minutes.map { "\($0) min" } ?? "Time unknown"]
             .compactMap { $0 }.joined(separator: "  ·  ")
     }
@@ -336,8 +386,11 @@ struct Assistant: View {
     func reason(_ work: WorkItem) -> String {
         if work.pinned { return "Pinned in Up next." }
         if store.data.learningGap(work, at: .now) > 0 { return "Your learning goal is behind pace." }
+        if let deadline = work.deadline, deadline <= .now.addingTimeInterval(86400) {
+            return deadline < .now ? "This task is overdue." : "This task is due soon."
+        }
+        if store.data.recentTask(work.id) { return "Continue where you left off." }
         if time > 0, work.minutes != nil { return "Fits your \(time) minutes." }
-        if work.deadline != nil { return "This task has an upcoming or overdue deadline." }
         return "An unfinished task you can start now."
     }
 
@@ -356,9 +409,10 @@ extension Assistant {
                     Button("Edit project") { project = current; state.route = .project }
                         .buttonStyle(ActionStyle())
                 }
-                ForEach(store.data.items.filter { $0.project == id && !$0.inbox }) { row($0, ordered: true) }
+                ForEach(store.data.items.filter { $0.project == id && !$0.inbox && $0.parent == nil && $0.outcome == nil }) { row($0, ordered: true) }
             } else {
                 heading("Library")
+                recurringSchedules
                 Button { selectedObjective = nil; state.route = .learning } label: {
                     Label("Learning objectives", systemImage: "graduationcap")
                 }.buttonStyle(ActionStyle())
@@ -381,7 +435,7 @@ extension Assistant {
                 }
                 Text("Standalone to-dos").font(.caption.weight(.semibold)).foregroundStyle(ember)
                 Button("Add standalone task") { edit(WorkItem(title: "")) }.buttonStyle(ActionStyle())
-                ForEach(store.data.items.filter { $0.project == nil && $0.objective == nil && !$0.inbox }) { row($0) }
+                ForEach(store.data.items.filter { $0.project == nil && $0.objective == nil && !$0.inbox && $0.parent == nil && $0.outcome == nil }) { row($0) }
             }
         }
     }
@@ -397,12 +451,10 @@ extension Assistant {
 
     func row(_ work: WorkItem, startable: Bool = false, ordered: Bool = false) -> some View {
         HStack(spacing: 9) {
-            if !work.inbox {
+            if !work.inbox && work.outcome == nil {
                 Button {
-                    store.update {
-                        if work.completed == nil { $0.complete(work.id) }
-                        else { $0.reopen(work.id) }
-                    }
+                    if work.completed == nil { finish(work) }
+                    else { store.update { $0.reopen(work.id) } }
                 } label: {
                     Image(systemName: work.completed == nil ? "square" : "checkmark.square.fill")
                         .foregroundStyle(work.completed == nil ? muted : ember)
@@ -436,7 +488,7 @@ extension Assistant {
     func move(_ work: WorkItem, direction: Int) {
         store.update { workspace in
             let members = workspace.items.indices.filter {
-                workspace.items[$0].project == work.project && !workspace.items[$0].inbox
+                workspace.items[$0].project == work.project && !workspace.items[$0].inbox && workspace.items[$0].parent == work.parent
             }
             guard let offset = members.firstIndex(where: { workspace.items[$0].id == work.id }),
                   members.indices.contains(offset + direction) else { return }
@@ -446,7 +498,8 @@ extension Assistant {
 
     func edit(_ work: WorkItem) {
         item = work
-        previous = state.route
+        manualSubtask = ""
+        if state.route != .task { previous = state.route }
         state.route = .task
     }
 
@@ -458,7 +511,9 @@ extension Assistant {
                 TextField("What do you need to do?", text: $item.title)
                     .textFieldStyle(.roundedBorder).focused($titleFocused).onSubmit(saveItem)
                     .onAppear { titleFocused = true }
-                if item.objective == nil { Toggle("Keep in Inbox", isOn: $item.inbox) }
+                if item.objective == nil && item.parent == nil && item.seriesID == nil {
+                    Toggle("Keep in Inbox", isOn: $item.inbox)
+                }
                 if !item.inbox {
                     if item.objective == nil {
                         Picker("Project", selection: $item.project) {
@@ -472,13 +527,13 @@ extension Assistant {
                             Text("\($0) min").tag(Optional($0))
                         }
                     }
-                    Toggle("Deadline", isOn: Binding(get: { item.deadline != nil },
+                    if item.seriesID == nil { Toggle("Deadline", isOn: Binding(get: { item.deadline != nil },
                                                       set: { item.deadline = $0 ? .now : nil }))
                     if item.deadline != nil {
                         DatePicker("Due", selection: Binding(get: { item.deadline ?? .now },
                                                                set: { item.deadline = $0 }),
                                    displayedComponents: [.date])
-                    }
+                    } }
                     Toggle("Pin in Up next", isOn: $item.pinned)
                     Toggle("Blocked", isOn: $item.blocked)
                     Toggle("Snooze", isOn: Binding(get: { item.snoozedUntil.map { $0 > .now } ?? false },
@@ -489,10 +544,22 @@ extension Assistant {
                     }
                 }
             }.glassCard()
+            if let saved = store.data.items.first(where: { $0.id == item.id }) {
+                checklist(saved)
+                if let rule = store.data.series.first(where: { $0.id == saved.seriesID }) {
+                    seriesSummary(rule, task: saved)
+                }
+            }
             HStack {
                 Button("Save", action: saveItem).buttonStyle(ActionStyle(primary: true))
                     .disabled(clean(item.title).isEmpty)
                 Button("Cancel") { state.route = previous }.buttonStyle(ActionStyle())
+                if !item.inbox && item.parent == nil && !store.data.items.contains(where: { $0.id == item.id }) {
+                    Button("Make recurring") {
+                        seriesDraft = TaskSeries(template: item)
+                        state.route = .series
+                    }.buttonStyle(ActionStyle()).disabled(clean(item.title).isEmpty)
+                }
             }
         }
     }
@@ -533,6 +600,8 @@ extension Assistant {
     var settings: some View {
         Group {
             heading("Settings")
+            DatePicker("Default recurring reminder", selection: defaultReminderTime,
+                       displayedComponents: .hourAndMinute).glassCard()
             VStack(alignment: .leading, spacing: 12) {
                 Picker("Screen edge", selection: $rightEdge) {
                     Text("Left").tag(false)

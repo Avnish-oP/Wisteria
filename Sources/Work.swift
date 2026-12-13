@@ -26,6 +26,9 @@ struct WorkItem: Identifiable, Codable {
     var blocked = false
     var created = Date()
     var objective: UUID?
+    var seriesID: UUID?
+    var occurrenceDay: Date?
+    var outcome: OccurrenceOutcome?
 }
 
 struct Focus: Codable {
@@ -55,6 +58,19 @@ struct Workspace: Codable {
     var projects: [Project] = []
     var focus: Focus?
     var history: [Focus] = []
+    private var savedSeries: [TaskSeries]?
+    private var savedDefaultReminderMinute: Int?
+
+    var series: [TaskSeries] {
+        get { savedSeries ?? [] }
+        set { savedSeries = newValue }
+    }
+
+    var defaultReminderMinute: Int {
+        get { savedDefaultReminderMinute ?? 9 * 60 }
+        set { savedDefaultReminderMinute = newValue }
+    }
+
     private var savedReminders: [Reminder]?
     private var savedObjectives: [LearningObjective]?
 
@@ -68,8 +84,36 @@ struct Workspace: Codable {
         set { savedObjectives = newValue }
     }
 
+    func descendants(of id: UUID) -> [UUID] {
+        var seen: Set<UUID> = [id]
+        var pending = [id]
+        while let parent = pending.popLast() {
+            for child in items where child.parent == parent && seen.insert(child.id).inserted {
+                pending.append(child.id)
+            }
+        }
+        return Array(seen.subtracting([id]))
+    }
+
+    func taskTime(_ id: UUID, at now: Date = .now) -> TimeInterval {
+        let ids = Set([id] + descendants(of: id))
+        return (history + (focus.map { [$0] } ?? [])).reduce(0) { total, session in
+            total + (ids.contains(session.item) ? session.correctedDuration ?? session.elapsed(at: now) : 0)
+        }
+    }
+
+    func recentTask(_ id: UUID) -> Bool {
+        let ids = Set([id] + descendants(of: id))
+        return history.last.map { ids.contains($0.item) } ?? false
+    }
+
     func eligible(_ item: WorkItem, at now: Date) -> Bool {
-        guard !item.inbox, item.completed == nil, !item.blocked,
+        eligible(item, at: now, visited: [])
+    }
+
+    private func eligible(_ item: WorkItem, at now: Date, visited: Set<UUID>) -> Bool {
+        guard !visited.contains(item.id), !item.inbox, item.completed == nil, item.outcome == nil,
+              item.occurrenceDay.map({ $0 <= now }) ?? true, !item.blocked,
               item.snoozedUntil.map({ $0 <= now }) ?? true else { return false }
         if let project = item.project, projects.first(where: { $0.id == project })?.status != .active {
             return false
@@ -80,7 +124,7 @@ struct Workspace: Codable {
         }
         if let parent = item.parent {
             guard let original = items.first(where: { $0.id == parent }) else { return false }
-            return eligible(original, at: now)
+            return eligible(original, at: now, visited: visited.union([item.id]))
         }
         return true
     }
@@ -90,6 +134,12 @@ struct Workspace: Codable {
             if $0.pinned != $1.pinned { return $0.pinned }
             let first = $0.deadline ?? .distantFuture
             let second = $1.deadline ?? .distantFuture
+            let soon = now.addingTimeInterval(24 * 3600)
+            if (first <= soon) != (second <= soon) { return first <= soon }
+            if first <= soon, first != second { return first < second }
+            let leftRecent = recentTask($0.id)
+            let rightRecent = recentTask($1.id)
+            if leftRecent != rightRecent { return leftRecent }
             if first != second { return first < second }
             return learningGap($0, at: now) > learningGap($1, at: now)
         }
@@ -109,16 +159,24 @@ struct Workspace: Codable {
     }
 
     mutating func start(_ id: UUID, at now: Date = .now) {
-        guard focus?.item != id else { return }
+        guard let item = items.first(where: { $0.id == id }), eligible(item, at: now) else { return }
+        if focus?.item == id {
+            if focus?.runningSince == nil { focus?.runningSince = now }
+            return
+        }
         stop(at: now)
         focus = Focus(item: id, started: now, runningSince: now, segments: [])
     }
 
     mutating func complete(_ id: UUID, at now: Date = .now) {
-        if focus?.item == id { stop(at: now) }
         guard let index = items.firstIndex(where: { $0.id == id }),
-              items[index].completed == nil else { return }
-        items[index].completed = now
+              items[index].completed == nil, items[index].outcome == nil else { return }
+        let affected = Set([id] + descendants(of: id))
+        if let focus, affected.contains(focus.item) { stop(at: now) }
+        for index in items.indices where affected.contains(items[index].id) && items[index].completed == nil {
+            items[index].completed = now
+        }
+        finishAutomaticAlert(for: id)
         if let goal = learningGoalIndex(for: items[index]),
            !objectives[goal].entries.contains(where: { $0.workItem == id }) {
             objectives[goal].entries.append(LearningEntry(date: now, units: 1, workItem: id))
@@ -150,12 +208,14 @@ final class WorkStore: ObservableObject {
     }
     private let url: URL
     private var loadFailed = false
+    private var needsUpgradeBackup = false
 
     init(url: URL? = nil) {
         self.url = url ?? URL.applicationSupportDirectory
             .appending(path: "Wisteria/workspace.json")
         do {
             data = try JSONDecoder().decode(Workspace.self, from: Data(contentsOf: self.url))
+            needsUpgradeBackup = true
         } catch let issue as CocoaError where issue.code == .fileReadNoSuchFile {
             return
         } catch {
@@ -171,6 +231,13 @@ final class WorkStore: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
+            if needsUpgradeBackup {
+                let backup = url.appendingPathExtension("before-recurrence")
+                if !FileManager.default.fileExists(atPath: backup.path) {
+                    try Data(contentsOf: url).write(to: backup, options: .atomic)
+                }
+                needsUpgradeBackup = false
+            }
             try JSONEncoder().encode(next).write(to: url, options: .atomic)
             data = next
             refreshReminders()
@@ -195,6 +262,9 @@ final class WorkStore: ObservableObject {
 
 enum RouterKey {
     private static let interactionLock = NSLock()
+    // A one-time Keychain approval applies to this process only. The lock
+    // protects the authorized key and the Keychain interaction setting.
+    nonisolated(unsafe) private static var authorizedSessionKey: String?
     private static let query: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "local.wisteria.openrouter",
@@ -205,6 +275,8 @@ enum RouterKey {
         if allowPrompt { interactionLock.lock() }
         else if !interactionLock.try() { throw SuggestionError.keychainAccess }
         defer { interactionLock.unlock() }
+        if !allowPrompt, let authorizedSessionKey { return authorizedSessionKey }
+        if allowPrompt { authorizedSessionKey = nil }
 
         // The login keychain uses an access-control list and can present a
         // prompt after a build changes the app signature.
@@ -225,12 +297,14 @@ enum RouterKey {
         guard status == errSecSuccess, let bytes = item as? Data,
               let key = String(data: bytes, encoding: .utf8), !key.isEmpty
         else { throw SuggestionError.keychainAccess }
+        if allowPrompt { authorizedSessionKey = key }
         return key
     }
 
     static func save(_ key: String) -> Bool {
         guard interactionLock.try() else { return false }
         defer { interactionLock.unlock() }
+        authorizedSessionKey = nil
         if key.isEmpty {
             let status = SecItemDelete(query as CFDictionary)
             return status == errSecSuccess || status == errSecItemNotFound

@@ -2,6 +2,7 @@ import Foundation
 
 enum ReminderRepeat: String, Codable, CaseIterable {
     case once = "Once", daily = "Daily", weekly = "Weekly"
+    case alternateDays = "Alternate days", weekdays = "Selected weekdays"
 }
 
 struct Reminder: Codable, Identifiable {
@@ -10,6 +11,8 @@ struct Reminder: Codable, Identifiable {
     var scheduled = Date.now.addingTimeInterval(300)
     var repetition = ReminderRepeat.once
     var linkedTask: UUID?
+    var weekdays: Set<Int>?
+    var automatic: Bool?
     var snoozedUntil: Date?
     var done = false
     var announced = false
@@ -26,14 +29,11 @@ struct Reminder: Codable, Identifiable {
     mutating func complete(at now: Date, calendar: Calendar = .current) {
         snoozedUntil = nil
         announced = false
-        guard repetition != .once else { done = true; return }
-        let interval = repetition == .daily ? 1 : 7
-        let days = calendar.dateComponents([.day], from: scheduled, to: max(now, scheduled)).day ?? 0
-        // Advance from the original scheduled time, even after a long snooze.
-        let offset = max(interval, days / interval * interval)
-        guard let candidate = calendar.date(byAdding: .day, value: offset, to: scheduled),
-              let next = calendar.date(byAdding: .day, value: candidate > now ? offset : offset + interval,
-                                       to: scheduled) else { done = true; return }
+        guard let next = repetition.next(after: max(now, scheduled), anchor: scheduled,
+                                         weekdays: weekdays ?? [], calendar: calendar) else {
+            done = true
+            return
+        }
         scheduled = next
     }
 }
@@ -94,11 +94,11 @@ struct ReviewSnapshot {
 
     func contains(_ date: Date) -> Bool { date >= period.start && date < period.end && date <= now }
 
-    var finished: [WorkItem] { workspace.items.filter { $0.completed.map(contains) ?? false } }
+    var finished: [WorkItem] { workspace.items.filter { $0.parent == nil && ($0.completed.map(contains) ?? false) } }
 
     var carryover: [WorkItem] {
         workspace.items.filter { item in
-            guard let deadline = item.deadline, contains(deadline), !item.inbox else { return false }
+            guard let deadline = item.deadline, contains(deadline), !item.inbox, item.parent == nil, item.outcome == nil else { return false }
             return item.completed.map { $0 >= period.end || $0 > now } ?? true
         }
     }

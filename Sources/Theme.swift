@@ -18,22 +18,12 @@ struct BlurGlass: NSViewRepresentable {
 
 struct Glass: View {
     var radius: CGFloat = 24
-    var artwork = false
+    @Environment(\.accessibilityReduceTransparency) var reduceTransparency
 
     var body: some View {
         ZStack {
-            BlurGlass()
-            Color(red: 0.12, green: 0.075, blue: 0.09).opacity(0.53)
-            if artwork, let url = Bundle.main.url(forResource: "Ember", withExtension: "png"),
-               let image = NSImage(contentsOf: url) {
-                GeometryReader { geometry in
-                    Image(nsImage: image)
-                        .resizable().scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .clipped().blur(radius: 12)
-                }
-                .opacity(0.18)
-            }
+            if !reduceTransparency { BlurGlass() }
+            Color(red: 0.12, green: 0.075, blue: 0.09).opacity(reduceTransparency ? 1 : 0.66)
             LinearGradient(colors: [.white.opacity(0.10), .clear, ember.opacity(0.16)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
         }
@@ -49,6 +39,8 @@ struct Glass: View {
 
 struct ActionStyle: ButtonStyle {
     var primary = false
+    @Environment(\.isEnabled) var enabled
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -62,7 +54,8 @@ struct ActionStyle: ButtonStyle {
                                    startPoint: .top, endPoint: .bottom))
             }
             .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.17)) }
-            .opacity(configuration.isPressed ? 0.68 : 1)
+            .opacity(enabled ? (configuration.isPressed ? 0.76 : 1) : 0.44)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
@@ -111,7 +104,9 @@ struct EdgeTab: View {
             }
         }
         .accessibilityLabel("Toggle Wisteria")
-        .accessibilityValue(store.dueReminders.isEmpty ? "" : "\(store.dueReminders.count) due reminders")
+        .accessibilityValue(store.dueReminders.isEmpty ?
+            (store.data.focus.map { $0.runningSince == nil ? "Focus paused" : "Focus running" } ?? "Idle") :
+            "\(store.dueReminders.count) due reminders")
         .help("Wisteria")
     }
 }

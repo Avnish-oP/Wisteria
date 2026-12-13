@@ -15,7 +15,7 @@ extension Assistant {
                 }
                 lessonIdeas(for: goal)
                 Text("Lessons and tasks").font(.headline)
-                let tasks = store.data.items.filter { $0.objective == goal.id && $0.parent == nil }
+                let tasks = store.data.items.filter { $0.objective == goal.id && $0.parent == nil && $0.outcome == nil }
                 if tasks.isEmpty { Text("Add the first lesson or practice task.").foregroundStyle(muted) }
                 ForEach(tasks.filter { $0.completed == nil }) { work in
                     row(work, startable: store.data.eligible(work, at: .now))

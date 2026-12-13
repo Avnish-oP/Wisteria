@@ -31,8 +31,10 @@ extension Assistant {
                 Label(item.title, systemImage: due ? "bell.badge.fill" : "bell")
                     .font(.headline).foregroundStyle(due ? ember : ivory)
                 Spacer()
-                Button("Edit") { reminder = item; state.route = .reminderEditor }
-                    .buttonStyle(ActionStyle())
+                if item.automatic != true {
+                    Button("Edit") { reminder = item; state.route = .reminderEditor }
+                        .buttonStyle(ActionStyle())
+                }
             }
             let label = due ? "Due" : item.snoozedUntil == nil ? "Scheduled" : "Snoozed until"
             Text(label + " · " + item.dueDate.formatted(date: .abbreviated, time: .shortened) +
@@ -44,8 +46,19 @@ extension Assistant {
             }
             if due {
                 HStack {
-                    Button("Done") { changeReminder(item.id) { $0.complete(at: .now) } }
-                        .buttonStyle(ActionStyle(primary: true))
+                    if item.automatic == true, let id = item.linkedTask,
+                       let task = store.data.items.first(where: { $0.id == id }) {
+                        Button("Start focus") { start(id) }.buttonStyle(ActionStyle(primary: true))
+                            .disabled(!store.data.eligible(task, at: .now))
+                        Button("Complete") { finish(task) }.buttonStyle(ActionStyle())
+                        Menu("More") {
+                            Button("Skip today") { store.update { $0.closeOccurrence(id, as: .skipped, at: .now) } }
+                            Button("Dismiss") { changeReminder(item.id) { $0.done = true } }
+                        }.fixedSize()
+                    } else {
+                        Button("Done") { changeReminder(item.id) { $0.complete(at: .now) } }
+                            .buttonStyle(ActionStyle(primary: true))
+                    }
                     Menu("Snooze") {
                         Button("1 minute") { snooze(item.id, minutes: 1) }
                         Button("10 minutes") { snooze(item.id, minutes: 10) }
@@ -80,9 +93,9 @@ extension Assistant {
                 TextField("What should Wisteria remind you about?", text: $reminder.title)
                     .textFieldStyle(.roundedBorder)
                 DatePicker("Remind me at", selection: $reminder.scheduled)
-                Picker("Repeat", selection: $reminder.repetition) {
-                    ForEach(ReminderRepeat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
+                RepeatPicker(repetition: $reminder.repetition, weekdays: Binding(
+                    get: { reminder.weekdays ?? [] }, set: { reminder.weekdays = $0 }),
+                    anchor: reminder.scheduled)
                 Picker("Linked task", selection: $reminder.linkedTask) {
                     Text("None").tag(nil as UUID?)
                     ForEach(store.data.items) { task in Text(task.title).tag(Optional(task.id)) }
@@ -90,7 +103,8 @@ extension Assistant {
             }.glassCard()
             HStack {
                 Button("Save reminder", action: saveReminder)
-                    .buttonStyle(ActionStyle(primary: true)).disabled(clean(reminder.title).isEmpty)
+                    .buttonStyle(ActionStyle(primary: true)).disabled(clean(reminder.title).isEmpty ||
+                        (reminder.repetition == .weekdays && (reminder.weekdays ?? []).isEmpty))
                 Button("Cancel") { state.route = .reminders }.buttonStyle(ActionStyle())
             }
         }
@@ -98,7 +112,15 @@ extension Assistant {
 
     func saveReminder() {
         reminder.title = clean(reminder.title)
-        guard !reminder.title.isEmpty else { return }
+        guard !reminder.title.isEmpty,
+              reminder.repetition != .weekdays || !(reminder.weekdays ?? []).isEmpty else { return }
+        if reminder.repetition == .weekdays,
+           !reminder.repetition.includes(reminder.scheduled, from: reminder.scheduled,
+                                        weekdays: reminder.weekdays ?? [], calendar: .current),
+           let next = reminder.repetition.next(after: reminder.scheduled, anchor: reminder.scheduled,
+                                              weekdays: reminder.weekdays ?? []) {
+            reminder.scheduled = next
+        }
         if store.update({ data in
             if let index = data.reminders.firstIndex(where: { $0.id == reminder.id }) {
                 if data.reminders[index].scheduled != reminder.scheduled {

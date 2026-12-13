@@ -68,7 +68,7 @@ import Foundation
         let window = DateInterval(start: now.addingTimeInterval(-2 * day),
                                   end: now.addingTimeInterval(day))
         var review = ReviewSnapshot(workspace: reopened.data, period: window, now: now)
-        precondition(review.total == 420 && review.finished.count == 2)
+        precondition(review.total == 420 && review.finished.count == 1)
         precondition(review.carryover.map(\.id) == [carryover.id])
         precondition(review.group(for: review.sessions[0]) == project.name)
         precondition(reopened.update { $0.history[0].correctedDuration = 300 })
@@ -106,9 +106,73 @@ import Foundation
                                              key: "fixture-rate-limit", session: session)
             preconditionFailure("Expected the rate limit to surface")
         } catch SuggestionError.http(429) {}
+        try recurrenceChecks()
         print("Passed automatic learning progress, reopen, AI list parsing, and mocked OpenRouter requests.")
         print("Passed workspace migration, task eligibility, reminder persistence, snooze and recurrence, learning pace, focus intervals, and Review corrections.")
     }
+
+    static func recurrenceChecks() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/New_York")!
+        func date(_ day: Int, hour: Int = 9) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: 3, day: day, hour: hour))!
+        }
+        let saturday = date(7)
+        let monday = date(9)
+        let wednesday = date(11)
+        precondition(ReminderRepeat.alternateDays.next(after: saturday, anchor: saturday, weekdays: [],
+                                                       calendar: calendar) == monday)
+        var repeating = Reminder()
+        repeating.scheduled = monday
+        repeating.repetition = .weekdays
+        repeating.weekdays = [2, 4, 6]
+        repeating.snooze(until: date(10))
+        repeating.complete(at: date(10), calendar: calendar)
+        precondition(repeating.scheduled == wednesday)
+
+        var workspace = Workspace()
+        var rule = TaskSeries(template: WorkItem(title: "Practice"), anchor: monday)
+        workspace.series = [rule]
+        workspace.reconcileSeries(at: monday, calendar: calendar)
+        let first = workspace.items[0]
+        let step = WorkItem(title: "Exercise", parent: first.id, minutes: 10)
+        workspace.items.append(step)
+        workspace.start(step.id, at: monday)
+        workspace.stop(at: monday.addingTimeInterval(600))
+        precondition(workspace.taskTime(first.id, at: monday) == 600)
+        workspace.reconcileSeries(at: wednesday, calendar: calendar)
+        workspace.reconcileSeries(at: wednesday, calendar: calendar)
+        precondition(workspace.items.count == 3 && workspace.reminders.count == 2)
+        precondition(workspace.items[0].outcome == .missed && workspace.reminders[0].done)
+        let current = workspace.items[2]
+        precondition(workspace.taskTime(current.id, at: wednesday) == 0)
+        precondition(workspace.descendants(of: current.id).isEmpty)
+        precondition(!workspace.eligible(step, at: wednesday))
+        let copied = try JSONDecoder().decode(Workspace.self, from: JSONEncoder().encode(workspace))
+        precondition(copied.series[0].generatedThrough == workspace.series[0].generatedThrough)
+
+        rule.policy = .carry
+        rule.customMinute = 18 * 60
+        workspace = Workspace()
+        workspace.series = [rule]
+        workspace.reconcileSeries(at: wednesday, calendar: calendar)
+        precondition(workspace.items.count == 2)
+        precondition(workspace.items[0].outcome == nil)
+        precondition(workspace.reminders.map(\.scheduled) == [date(9, hour: 18), date(11, hour: 18)])
+        let parent = workspace.items[0]
+        let child = WorkItem(title: "Part one", parent: parent.id)
+        workspace.items.append(child)
+        workspace.start(child.id, at: monday)
+        workspace.complete(parent.id, at: monday.addingTimeInterval(300))
+        precondition(workspace.focus == nil && workspace.items.last?.completed != nil)
+        precondition(workspace.taskTime(parent.id, at: wednesday) == 300)
+        precondition(workspace.reminders[0].done && !workspace.reminders[1].done)
+
+        workspace.closeOccurrence(workspace.items[1].id, as: .skipped, at: wednesday)
+        precondition(workspace.items[1].outcome == .skipped && workspace.reminders[1].done)
+        print("Passed alternate days across daylight saving, selected weekdays, both missed policies, recurrence persistence, and subtask rollups.")
+    }
+
 }
 
 final class SuggestionStub: URLProtocol {
